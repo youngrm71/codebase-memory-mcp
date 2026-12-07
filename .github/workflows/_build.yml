@@ -43,9 +43,12 @@ jobs:
             cxx: g++
           # The macOS minimum (14.0) is pinned in Makefile.cbm, not inherited
           # from this runner's SDK, so both darwin binaries still start on macOS 14.
-          - os: macos-latest   # Lore fork: macos-15 arm64 runners were unavailable (capacity); the minimum macOS is pinned in Makefile.cbm
+          # Lore fork: hosted macOS arm64 runners were unavailable (capacity),
+          # so darwin/arm64 is cross-compiled on the Intel runner (--arch arm64).
+          - os: macos-15-intel
             goos: darwin
             goarch: arm64
+            arch: arm64
             cc: cc
             cxx: c++
           - os: macos-15-intel
@@ -78,12 +81,16 @@ jobs:
           VERSION: ${{ inputs.version }}
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
+          set --
+          [ -z "$TARGET_ARCH" ] || set -- --arch "$TARGET_ARCH"
           if [ -n "$VERSION" ]; then
-            scripts/build.sh --with-ui --version "$VERSION" "CC=$CC" "CXX=$CXX"
+            scripts/build.sh "$@" --with-ui --version "$VERSION" "CC=$CC" "CXX=$CXX"
           else
-            scripts/build.sh --with-ui "CC=$CC" "CXX=$CXX"
+            scripts/build.sh "$@" --with-ui "CC=$CC" "CXX=$CXX"
           fi
+          [ -z "$TARGET_ARCH" ] || { file build/c/codebase-memory-mcp; lipo -archs build/c/codebase-memory-mcp | grep -qx "$TARGET_ARCH"; }
 
       - name: Frontend integrity scan
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
