@@ -43,7 +43,7 @@ jobs:
             cxx: g++
           # The macOS minimum (14.0) is pinned in Makefile.cbm, not inherited
           # from this runner's SDK, so both darwin binaries still start on macOS 14.
-          - os: macos-15
+          - os: macos-14   # Lore fork: macos-15 arm64 runners were unavailable (capacity); the minimum macOS is pinned in Makefile.cbm
             goos: darwin
             goarch: arm64
             cc: cc
