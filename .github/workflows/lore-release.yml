@@ -3,11 +3,14 @@
 # VirusTotal scan, no npm/PyPI/registry publishing) and creates a GitHub
 # Release holding the archives and checksums.txt.
 #
-#   git tag -a v0.12.2-lore.1 -m "..." && git push origin v0.12.2-lore.1
+# Tag the commit, push the tag, then push the branch: a push to lore/release
+# builds, and publishes only when HEAD carries a v<upstream>-lore.<n> tag.
+#   git tag -a v0.12.2-lore.2 -m "..." && git push origin v0.12.2-lore.2 lore/release
 name: Lore release
 
 on:
   push:
+    branches: ['lore/release']
     tags: ['v*-lore.*']
   workflow_dispatch:
     inputs:
@@ -20,28 +23,48 @@ permissions:
   contents: read
 
 concurrency:
-  group: lore-release-${{ inputs.version || github.ref_name }}
+  group: lore-release-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          INPUT: ${{ inputs.version }}
+        run: |
+          v=$INPUT
+          [ -n "$v" ] || case "$GITHUB_REF" in refs/tags/*) v=$GITHUB_REF_NAME ;; esac
+          [ -n "$v" ] || v=$(git tag --points-at HEAD --list 'v*-lore.*' | sort -V | tail -1)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "release version: ${v:-none (untagged push: nothing to publish)}"
+
   build:
+    needs: version
+    if: needs.version.outputs.version != ''
     uses: ./.github/workflows/_build.yml
     permissions:
       contents: read
       id-token: write
       attestations: write
     with:
-      version: ${{ inputs.version || github.ref_name }}
+      version: ${{ needs.version.outputs.version }}
       attest: true
       scan_candidates: false
 
   publish:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      VERSION: ${{ inputs.version || github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Download the selected containers
