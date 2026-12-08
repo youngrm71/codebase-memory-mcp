@@ -524,6 +524,206 @@ int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     return 0;
 }
 
+/* ── Branch read without git (list_projects fast path) ───────────── */
+
+static bool path_exists(const char *path) {
+    cbm_path_info_t info;
+    return cbm_path_info_utf8(path, &info) == CBM_PATH_INFO_OK;
+}
+
+/* First line of a small file, CR/LF trimmed. False if unreadable or empty. */
+static bool read_first_line(const char *file, char *out, size_t out_size) {
+    if (!path_is_regular_file(file)) {
+        return false;
+    }
+    FILE *f = cbm_fopen(file, "r");
+    if (!f) {
+        return false;
+    }
+    bool ok = fgets(out, (int)out_size, f) != NULL;
+    fclose(f);
+    if (!ok) {
+        out[0] = '\0';
+        return false;
+    }
+    trim_newlines(out);
+    return out[0] != '\0';
+}
+
+/* The common git dir for git_dir: <git_dir>/commondir (linked worktrees),
+ * else git_dir itself. */
+static bool resolve_common_dir(const char *git_dir, char *out, size_t out_size) {
+    char file[GIT_OUTPUT_MAX];
+    int n = snprintf(file, sizeof(file), "%s/commondir", git_dir);
+    if (n < 0 || n >= (int)sizeof(file)) {
+        return false;
+    }
+    char rel[GIT_OUTPUT_MAX];
+    if (!path_exists(file)) {
+        n = snprintf(out, out_size, "%s", git_dir);
+    } else if (read_first_line(file, rel, sizeof(rel))) {
+        n = path_is_absolute(rel) ? snprintf(out, out_size, "%s", rel)
+                                  : snprintf(out, out_size, "%s/%s", git_dir, rel);
+    } else {
+        return false;
+    }
+    return n > 0 && n < (int)out_size;
+}
+
+static bool is_hex_id(const char *s) {
+    size_t n = strlen(s);
+    if (n != 40 && n != 64) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!isxdigit((unsigned char)s[i]) || isupper((unsigned char)s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* True when `symbolic-ref --short` would NOT print the bare <name> for
+ * refs/heads/<name>: git shortens to the first rule that resolves uniquely,
+ * so another ref spelled the same (a tag, a remote, refs/<name>, or a
+ * <name> file in the git dir) makes it print "heads/<name>" instead. Checks
+ * loose refs in both dirs and the packed-refs list. True on any doubt. */
+static bool short_name_ambiguous(const char *git_dir, const char *common_dir, const char *name) {
+    static const char *const rules[] = {"%s", "refs/%s", "refs/tags/%s", "refs/remotes/%s",
+                                        "refs/remotes/%s/HEAD"};
+    const size_t rule_count = sizeof(rules) / sizeof(rules[0]);
+    char ref[GIT_OUTPUT_MAX];
+    char file[GIT_OUTPUT_MAX];
+    for (size_t i = 0; i < rule_count; i++) {
+        int n = snprintf(ref, sizeof(ref), rules[i], name);
+        if (n < 0 || n >= (int)sizeof(ref)) {
+            return true;
+        }
+        const char *dirs[] = {git_dir, common_dir};
+        for (size_t d = 0; d < 2; d++) {
+            n = snprintf(file, sizeof(file), "%s/%s", dirs[d], ref);
+            if (n < 0 || n >= (int)sizeof(file)) {
+                return true;
+            }
+            if (path_exists(file)) {
+                return true;
+            }
+        }
+    }
+
+    int n = snprintf(file, sizeof(file), "%s/packed-refs", common_dir);
+    if (n < 0 || n >= (int)sizeof(file)) {
+        return true;
+    }
+    if (!path_exists(file)) {
+        return false;
+    }
+    FILE *f = cbm_fopen(file, "r");
+    if (!f) {
+        return true;
+    }
+    bool ambiguous = false;
+    char line[GIT_OUTPUT_MAX];
+    while (!ambiguous && fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] != '\n' && !feof(f)) {
+            ambiguous = true; /* overlong line: do not guess */
+            break;
+        }
+        trim_newlines(line);
+        if (line[0] == '#' || line[0] == '^') {
+            continue;
+        }
+        const char *sp = strchr(line, ' ');
+        if (!sp) {
+            continue;
+        }
+        const char *packed = sp + 1;
+        for (size_t i = 1; i < rule_count; i++) {
+            n = snprintf(ref, sizeof(ref), rules[i], name);
+            if (n > 0 && n < (int)sizeof(ref) && strcmp(packed, ref) == 0) {
+                ambiguous = true;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return ambiguous;
+}
+
+/* 1 = answered from <path>/.git without git; 0 = caller must ask git.
+ * Only the two plain forms are answered: HEAD naming a local branch, and a
+ * detached HEAD holding a full commit id. Everything else (no .git at path,
+ * reftable, odd HEAD, ambiguous short name) is left to git. */
+static int branch_from_dot_git(const char *path, char *branch, size_t branch_size) {
+    char git_dir[GIT_OUTPUT_MAX];
+    char dot_git[GIT_OUTPUT_MAX];
+    int n = snprintf(dot_git, sizeof(dot_git), "%s/.git", path);
+    if (n < 0 || n >= (int)sizeof(dot_git)) {
+        return 0;
+    }
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(dot_git, &info) != CBM_PATH_INFO_OK) {
+        return 0;
+    }
+    if (info.is_directory) {
+        snprintf(git_dir, sizeof(git_dir), "%s", dot_git);
+    } else if (!info.is_regular || !read_gitlink_target(path, git_dir, sizeof(git_dir))) {
+        return 0;
+    }
+
+    char common_dir[GIT_OUTPUT_MAX];
+    if (!resolve_common_dir(git_dir, common_dir, sizeof(common_dir))) {
+        return 0;
+    }
+    /* A reftable repository keeps a placeholder HEAD; only git can read it. */
+    char probe[GIT_OUTPUT_MAX];
+    n = snprintf(probe, sizeof(probe), "%s/reftable", common_dir);
+    if (n < 0 || n >= (int)sizeof(probe) || path_exists(probe)) {
+        return 0;
+    }
+    /* git only treats a directory as a repository when it has objects/ and
+     * refs/; without them rev-parse fails, so let git give that answer. */
+    const char *needed[] = {"objects", "refs"};
+    for (size_t i = 0; i < 2; i++) {
+        n = snprintf(probe, sizeof(probe), "%s/%s", common_dir, needed[i]);
+        if (n < 0 || n >= (int)sizeof(probe) || !cbm_is_dir(probe)) {
+            return 0;
+        }
+    }
+
+    char head_file[GIT_OUTPUT_MAX];
+    n = snprintf(head_file, sizeof(head_file), "%s/HEAD", git_dir);
+    if (n < 0 || n >= (int)sizeof(head_file)) {
+        return 0;
+    }
+    char head[GIT_OUTPUT_MAX];
+    if (!read_first_line(head_file, head, sizeof(head))) {
+        return 0;
+    }
+
+    if (is_hex_id(head)) {
+        n = snprintf(branch, branch_size, "%s", "DETACHED");
+        return n > 0 && (size_t)n < branch_size ? 1 : 0;
+    }
+    static const char prefix[] = "ref: refs/heads/";
+    if (strncmp(head, prefix, sizeof(prefix) - 1) != 0) {
+        return 0;
+    }
+    const char *name = head + sizeof(prefix) - 1;
+    if (!name[0] || strchr(name, ' ') || strchr(name, '\t') ||
+        short_name_ambiguous(git_dir, common_dir, name)) {
+        return 0;
+    }
+    /* Match git_capture_into: one output line, at most branch_size-1 bytes. */
+    size_t len = strlen(name);
+    if (len + 1 > branch_size) {
+        return 0;
+    }
+    memcpy(branch, name, len + 1);
+    return 1;
+}
+
 int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t branch_size) {
     if (!is_git || !branch || branch_size == 0) {
         return CBM_NOT_FOUND;
@@ -536,6 +736,13 @@ int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t 
     if (!cbm_is_dir(path)) {
         return 0;
     }
+    /* Fast path: read <path>/.git/HEAD directly. Starting git twice per
+     * project dominated list_projects (~50ms per row). */
+    if (branch_from_dot_git(path, branch, branch_size) == 1) {
+        *is_git = true;
+        return 0;
+    }
+    branch[0] = '\0';
     char worktree_root[GIT_OUTPUT_MAX];
     if (git_capture_into(path, "rev-parse --show-toplevel", worktree_root, sizeof(worktree_root)) !=
         0) {

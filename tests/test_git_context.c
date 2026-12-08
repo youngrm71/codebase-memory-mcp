@@ -648,6 +648,140 @@ TEST(git_branch_resolve_matches_full_context) {
 #endif /* _WIN32 */
 }
 
+/* ── Branch read from .git/HEAD (no git process) ───────────────────
+ * cbm_git_branch_resolve reads <path>/.git/HEAD itself for a checkout root on
+ * a branch or a detached commit, and asks git for everything else. Each case
+ * must equal the git-based answer (cbm_git_context_resolve runs the same
+ * `rev-parse --show-toplevel` + `symbolic-ref --quiet --short HEAD`). Running
+ * it again with git off PATH shows which cases skip git: those still answer,
+ * while a fallback case finds no git and reports "not git". */
+
+#ifndef _WIN32
+typedef struct {
+    bool is_git;
+    char branch[CBM_GIT_BRANCH_MAX];
+} branch_answer_t;
+
+static branch_answer_t branch_answer(const char *path) {
+    branch_answer_t a = {0};
+    (void)cbm_git_branch_resolve(path, &a.is_git, a.branch, sizeof(a.branch));
+    return a;
+}
+
+static branch_answer_t branch_answer_without_git(const char *path) {
+    const char *saved = getenv("PATH");
+    char *copy = saved ? strdup(saved) : NULL;
+    setenv("PATH", "/nonexistent-cbm-no-git", 1);
+    branch_answer_t a = branch_answer(path);
+    if (copy) {
+        setenv("PATH", copy, 1);
+        free(copy);
+    } else {
+        unsetenv("PATH");
+    }
+    return a;
+}
+
+/* 1 = fast path matches git, 2 = matches git and needed git (fallback),
+ * 0 = disagreement. `want` NULL means "not git". */
+static int branch_fast_vs_git(const char *path, const char *want) {
+    cbm_git_context_t ctx = {0};
+    (void)cbm_git_context_resolve(path, &ctx);
+    branch_answer_t fast = branch_answer(path);
+    branch_answer_t nogit = branch_answer_without_git(path);
+    const char *git_branch = ctx.is_git && ctx.branch ? ctx.branch : "";
+    bool agrees = fast.is_git == ctx.is_git && fast.is_git == (want != NULL) &&
+                  strcmp(fast.branch, git_branch) == 0 &&
+                  strcmp(fast.branch, want ? want : "") == 0;
+    cbm_git_context_free(&ctx);
+    if (!agrees) {
+        fprintf(stderr, "  branch mismatch at %s: got %d '%s', want '%s'\n", path, fast.is_git,
+                fast.branch, want ? want : "(not git)");
+        return 0;
+    }
+    if (nogit.is_git == fast.is_git && strcmp(nogit.branch, fast.branch) == 0) {
+        return 1;
+    }
+    return !nogit.is_git && nogit.branch[0] == '\0' ? 2 : 0;
+}
+#endif /* _WIN32 */
+
+TEST(git_branch_resolve_reads_head_without_git) {
+#ifdef _WIN32
+    SKIP_PLATFORM("git-based branch test not supported on Windows CI");
+#else
+    char plain[512];
+    char repo[512];
+    char wt[512];
+    char *tmp = th_mktempdir("cbm_headread_plain");
+    if (!tmp) FAIL("th_mktempdir returned NULL");
+    snprintf(plain, sizeof(plain), "%s", tmp);
+    tmp = th_mktempdir("cbm_headread_wt");
+    if (!tmp) FAIL("th_mktempdir returned NULL");
+    snprintf(wt, sizeof(wt), "%s", tmp);
+    th_rmtree(wt); /* git worktree add creates it */
+    tmp = th_mktempdir("cbm_headread");
+    if (!tmp) FAIL("th_mktempdir returned NULL");
+    snprintf(repo, sizeof(repo), "%s", tmp);
+    if (make_git_repo(repo) != 0) {
+        th_rmtree(repo);
+        th_rmtree(plain);
+        SKIP_PLATFORM("git not available to init a repo");
+    }
+    char sub[600];
+    snprintf(sub, sizeof(sub), "%s/sub", repo);
+    ASSERT_EQ(th_mkdir_p(sub), 0);
+
+    /* Normal repository on a branch: read from HEAD, no git. */
+    ASSERT_EQ(git_run(repo, "checkout -q -b main-line"), 0);
+    ASSERT_EQ(branch_fast_vs_git(repo, "main-line"), 1);
+    /* Branch name with slashes. */
+    ASSERT_EQ(git_run(repo, "checkout -q -b feature/x"), 0);
+    ASSERT_EQ(branch_fast_vs_git(repo, "feature/x"), 1);
+    /* A subfolder has no .git of its own: git answers. */
+    ASSERT_EQ(branch_fast_vs_git(sub, "feature/x"), 2);
+    /* A tag spelled like the branch makes git print "heads/feature/x"; the
+     * short name is ambiguous, so git answers that too (loose, then packed). */
+    ASSERT_EQ(git_run(repo, "tag feature/x"), 0);
+    ASSERT_EQ(branch_fast_vs_git(repo, "heads/feature/x"), 2);
+    ASSERT_EQ(git_run(repo, "pack-refs --all"), 0);
+    ASSERT_EQ(branch_fast_vs_git(repo, "heads/feature/x"), 2);
+    ASSERT_EQ(git_run(repo, "tag -d feature/x"), 0);
+    ASSERT_EQ(branch_fast_vs_git(repo, "feature/x"), 1);
+    /* Linked worktree: .git is a "gitdir:" file. */
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd), "worktree add -q -b wt/branch \"%s\"", wt);
+    if (git_run(repo, cmd) != 0) {
+        th_rmtree(repo);
+        th_rmtree(plain);
+        SKIP_PLATFORM("git worktree add unavailable");
+    }
+    ASSERT_EQ(branch_fast_vs_git(wt, "wt/branch"), 1);
+    ASSERT_EQ(git_run(wt, "checkout -q --detach"), 0);
+    ASSERT_EQ(branch_fast_vs_git(wt, "DETACHED"), 1);
+    /* Detached HEAD in the main checkout. */
+    ASSERT_EQ(git_run(repo, "checkout -q --detach"), 0);
+    ASSERT_EQ(branch_fast_vs_git(repo, "DETACHED"), 1);
+    /* A folder outside any repository. */
+    ASSERT_EQ(branch_fast_vs_git(plain, NULL), 1);
+    /* CRLF line endings in HEAD (as a Windows editor might leave them). */
+    ASSERT_EQ(git_run(repo, "checkout -q feature/x"), 0);
+    char head[700];
+    snprintf(head, sizeof(head), "%s/.git/HEAD", repo);
+    th_write_file(head, "ref: refs/heads/feature/x\r\n");
+    branch_answer_t crlf = branch_answer_without_git(repo);
+    ASSERT_TRUE(crlf.is_git);
+    ASSERT_STR_EQ(crlf.branch, "feature/x");
+
+    snprintf(cmd, sizeof(cmd), "worktree remove --force \"%s\"", wt);
+    (void)git_run(repo, cmd);
+    th_rmtree(wt);
+    th_rmtree(repo);
+    th_rmtree(plain);
+    PASS();
+#endif /* _WIN32 */
+}
+
 /* The freshness verdict reads this snapshot, so an inherited GIT_DIR /
  * GIT_WORK_TREE pointing at a dirty decoy must not make a clean fixture
  * report the decoy's changes as its own (#2003). */
@@ -958,6 +1092,7 @@ TEST(worktree_status_unavailable_non_repo) {
 
 SUITE(git_context) {
     RUN_TEST(git_branch_resolve_matches_full_context);
+    RUN_TEST(git_branch_resolve_reads_head_without_git);
     RUN_TEST(root_exists_non_ascii_directory);
     RUN_TEST(canonical_root_repo_root);
     RUN_TEST(canonical_root_subdir);
