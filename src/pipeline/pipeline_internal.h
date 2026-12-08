@@ -1897,7 +1897,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      extraction (extract_calls.c), so their CALLS edges are present. An
  *      index built before omitted those call sites, so it rebuilds once on
  *      upgrade.
- *  24: a JS/TS anonymous function assigned to a static member path
+ *  24: Dart: a mixin's members are Methods of the mixin (extract_defs.c,
+ *      extract_unified.c); local names and a member's parameters bind their
+ *      scope (extract_usages.c, extract_unified.c); and a bare call in a
+ *      member's body to the one Method of its name that the enclosing
+ *      class-like declaration declares is proven to that method, strategy
+ *      import_scope (site_bind.c). An index built before holds the name
+ *      chain's edges for those calls and usages of locals as references, so
+ *      it rebuilds once on upgrade.
+ *  25: a JS/TS anonymous function assigned to a static member path
  *      (`a.b.fn = function…`, `a.fn = async () => …`) where no named function
  *      encloses it is a Function named after the property, its QN keeps the
  *      owning path, and the calls in its body are sourced from it rather than
@@ -1906,9 +1914,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      unwrapping `wrapper(ref)`, so middleware is never its handler
  *      (helpers.c, extract_defs.c, extract_unified.c, extract_calls.c). An
  *      index built before holds none of these Functions for its unchanged
- *      .js/.ts files, so it rebuilds once on upgrade.
+ *      .js/.ts files, so it rebuilds once on upgrade. (Lore fork: this shipped as
+ *      24 in 0.12.2-lore.1..5; upstream then used 24 for Dart, so it moved to
+ *      25 and every index rebuilds once.)
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 24 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 25 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
