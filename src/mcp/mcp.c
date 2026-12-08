@@ -774,10 +774,10 @@ static const tool_def_t TOOLS[] = {
      "{\"type\":\"object\",\"properties\":{"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
      "\"detail\":{\"type\":\"string\",\"enum\":[\"identity\",\"stats\"],"
-     "\"default\":\"identity\",\"description\":\"stats adds node/edge/database-size counts.\"},"
+     "\"default\":\"identity\",\"description\":\"stats adds node/edge/database-size counts and indexed_at.\"},"
      "\"include_details\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"Alias for detail=stats: include branch, node/edge counts and database "
-     "size. Slower.\"},"
+     "\"description\":\"Alias for detail=stats: include branch, node/edge counts, database "
+     "size and indexed_at. Slower.\"},"
      "\"limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
      "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
      "\"metadata_only\":{\"type\":\"boolean\",\"default\":false,"
@@ -3021,6 +3021,7 @@ typedef struct {
     char *root_path;
     char *db_file;
     char *branch;
+    char *indexed_at; /* store value, as index_status prints it; NULL if none */
     int nodes;
     int edges;
     int64_t size_bytes;
@@ -3035,6 +3036,7 @@ static void project_record_clear(mcp_project_record_t *record) {
     free(record->root_path);
     free(record->db_file);
     free(record->branch);
+    free(record->indexed_at);
     memset(record, 0, sizeof(*record));
 }
 
@@ -3104,6 +3106,10 @@ static project_record_status_t read_project_record_identity(const char *dir_path
          * all three for long roots. */
         record->root_path = (char *)proj.root_path;
         proj.root_path = NULL;
+        /* Kept for the stats projection: index_status reports this value as
+         * indexed_at, and the listing hands the same string back. */
+        record->indexed_at = (char *)proj.indexed_at;
+        proj.indexed_at = NULL;
         cbm_project_free_fields(&proj);
     }
     cbm_store_close(pstore);
@@ -3165,6 +3171,8 @@ static void add_project_record_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
         yyjson_mut_obj_add_int(doc, p, "nodes", record->nodes);
         yyjson_mut_obj_add_int(doc, p, "edges", record->edges);
         yyjson_mut_obj_add_int(doc, p, "size_bytes", record->size_bytes);
+        yyjson_mut_obj_add_strcpy(doc, p, "indexed_at",
+                                  record->indexed_at ? record->indexed_at : "");
     }
     yyjson_mut_arr_add_val(arr, p);
 }
@@ -3334,11 +3342,12 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
         cbm_sb_init(&sb);
         const char *metadata_cols[] = {"name", "root_path"};
         const char *identity_cols[] = {"name", "root_path", "branch"};
-        const char *stats_cols[] = {"name", "root_path", "branch", "nodes", "edges", "size_bytes"};
+        const char *stats_cols[] = {"name",  "root_path",  "branch",    "nodes",
+                                    "edges", "size_bytes", "indexed_at"};
         const char *const *cols = metadata_only   ? metadata_cols
                                   : include_stats ? stats_cols
                                                   : identity_cols;
-        int column_count = metadata_only ? 2 : include_stats ? 6 : 3;
+        int column_count = metadata_only ? 2 : include_stats ? 7 : 3;
         int page_count = end - start;
         size_t cell_count = (size_t)page_count * (size_t)column_count;
         const char **cells = cell_count > 0 && cell_count <= SIZE_MAX / sizeof(*cells)
@@ -3367,10 +3376,11 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
                     cells[base + 3U] = numbers[number_base];
                     cells[base + 4U] = numbers[number_base + 1U];
                     cells[base + 5U] = numbers[number_base + 2U];
+                    cells[base + 6U] = record->indexed_at ? record->indexed_at : "";
                 }
             }
-            const bool string_cols[] = {true, true, true, false, false, false};
-            const bool prefix_cols[] = {false, true, false, false, false, false};
+            const bool string_cols[] = {true, true, true, false, false, false, true};
+            const bool prefix_cols[] = {false, true, false, false, false, false, false};
             cbm_tree_table_rows_profiled(&sb, "projects", page_count, cols, column_count, cells,
                                          string_cols, prefix_cols);
         } else {
@@ -3386,6 +3396,8 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
                     cbm_tree_cell_int(&sb, records[i].nodes, false);
                     cbm_tree_cell_int(&sb, records[i].edges, false);
                     cbm_tree_cell_int(&sb, (long long)records[i].size_bytes, false);
+                    cbm_tree_cell_str(&sb, records[i].indexed_at ? records[i].indexed_at : "",
+                                      false);
                 }
                 cbm_tree_row_end(&sb);
             }

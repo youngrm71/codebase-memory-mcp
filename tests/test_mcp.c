@@ -6927,7 +6927,8 @@ TEST(tool_list_projects_tree_uses_one_stable_header_and_keeps_json_direct) {
 
     bool tree_shape =
         tree && strstr(tree, "projects_refs:") &&
-        strstr(tree, "projects: 12  (cols: name root_path branch nodes edges size_bytes)") &&
+        strstr(tree, "projects: 12  (cols: name root_path branch nodes edges size_bytes "
+               "indexed_at)") &&
         strstr(tree, "lean-project-00") && strstr(tree, "lean-project-11") &&
         strstr(tree, "total: 12") && strstr(tree, "returned: 12") &&
         strstr(tree, "has_more: false") && !strstr(tree, "\"name\":");
@@ -6947,7 +6948,8 @@ TEST(tool_list_projects_tree_uses_one_stable_header_and_keeps_json_direct) {
         json_direct = projects && yyjson_arr_size(projects) == PROJECTS && first &&
                       yyjson_obj_get(first, "name") && yyjson_obj_get(first, "root_path") &&
                       yyjson_obj_get(first, "nodes") && yyjson_obj_get(first, "edges") &&
-                      yyjson_obj_get(first, "size_bytes") && !strstr(json, "rows_refs");
+                      yyjson_obj_get(first, "size_bytes") &&
+                      yyjson_obj_get(first, "indexed_at") && !strstr(json, "rows_refs");
         yyjson_doc_free(doc);
     }
 
@@ -6976,6 +6978,128 @@ TEST(tool_list_projects_tree_uses_one_stable_header_and_keeps_json_direct) {
     ASSERT_TRUE(page_truthful);
     ASSERT_TRUE(json_direct);
     ASSERT_TRUE(json_structured);
+    PASS();
+}
+
+/* Lore's Graphs page reads nodes, edges and indexed_at for every project from
+ * one list_projects call instead of one index_status call per project, so the
+ * stats projection's indexed_at must be the exact string index_status prints.
+ * Only stats carries it: identity and metadata_only keep their shapes. */
+TEST(tool_list_projects_stats_indexed_at_matches_index_status) {
+    char cache[256];
+    snprintf(cache, sizeof(cache), "%s/cbm-list-indexed-at-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    enum { PROJECTS = 3 };
+    for (int i = 0; i < PROJECTS; i++) {
+        char project[32];
+        char db_path[512];
+        char root_path[512];
+        snprintf(project, sizeof(project), "stamp-project-%d", i);
+        snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+        snprintf(root_path, sizeof(root_path), "/nonexistent/stamp-project-%d", i);
+        cbm_store_t *store = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(store);
+        ASSERT_EQ(cbm_store_upsert_project(store, project, root_path), CBM_STORE_OK);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = "entry",
+                           .qualified_name = "stamp.entry",
+                           .file_path = "src/main.c",
+                           .start_line = 1,
+                           .end_line = 1};
+        ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+        cbm_store_close(store);
+    }
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char *stats_response = cbm_mcp_handle_tool(
+        srv, "list_projects", "{\"limit\":50,\"format\":\"json\",\"detail\":\"stats\"}");
+    char *stats = extract_text_content(stats_response);
+    char *alias_response = cbm_mcp_handle_tool(
+        srv, "list_projects", "{\"limit\":50,\"format\":\"json\",\"include_details\":true}");
+    char *alias = extract_text_content(alias_response);
+    char *identity_response =
+        cbm_mcp_handle_tool(srv, "list_projects", "{\"limit\":50,\"format\":\"json\"}");
+    char *identity = extract_text_content(identity_response);
+    char *identity_tree_response = cbm_mcp_handle_tool(srv, "list_projects", "{\"limit\":50}");
+    char *identity_tree = extract_text_content(identity_tree_response);
+    char *metadata_response = cbm_mcp_handle_tool(
+        srv, "list_projects", "{\"limit\":50,\"format\":\"json\",\"metadata_only\":true}");
+    char *metadata = extract_text_content(metadata_response);
+
+    int matched = 0;
+    yyjson_doc *doc = stats ? yyjson_read(stats, strlen(stats), 0) : NULL;
+    yyjson_val *projects = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "projects") : NULL;
+    size_t idx, max;
+    yyjson_val *row;
+    if (projects && yyjson_is_arr(projects)) {
+        yyjson_arr_foreach(projects, idx, max, row) {
+            const char *name = yyjson_get_str(yyjson_obj_get(row, "name"));
+            const char *listed = yyjson_get_str(yyjson_obj_get(row, "indexed_at"));
+            if (!name || !listed || !listed[0]) {
+                continue;
+            }
+            char args[128];
+            snprintf(args, sizeof(args), "{\"project\":\"%s\",\"format\":\"json\"}", name);
+            char *status_response = cbm_mcp_handle_tool(srv, "index_status", args);
+            char *status = extract_text_content(status_response);
+            yyjson_doc *sdoc = status ? yyjson_read(status, strlen(status), 0) : NULL;
+            const char *reported =
+                sdoc ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(sdoc), "indexed_at"))
+                     : NULL;
+            if (reported && strcmp(reported, listed) == 0) {
+                matched++;
+            }
+            if (sdoc) {
+                yyjson_doc_free(sdoc);
+            }
+            free(status);
+            free(status_response);
+        }
+    }
+    if (doc) {
+        yyjson_doc_free(doc);
+    }
+
+    bool alias_has = alias && strstr(alias, "\"indexed_at\":\"");
+    bool identity_lacks = identity && strstr(identity, "\"root_path\"") &&
+                          !strstr(identity, "indexed_at") && !strstr(identity, "\"nodes\"");
+    bool identity_tree_lacks = identity_tree &&
+                               strstr(identity_tree, "(cols: name root_path branch)") &&
+                               !strstr(identity_tree, "indexed_at");
+    bool metadata_lacks = metadata && strstr(metadata, "\"root_path\"") &&
+                          !strstr(metadata, "indexed_at") && !strstr(metadata, "\"nodes\"");
+
+    free(stats);
+    free(stats_response);
+    free(alias);
+    free(alias_response);
+    free(identity);
+    free(identity_response);
+    free(identity_tree);
+    free(identity_tree_response);
+    free(metadata);
+    free(metadata_response);
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    for (int i = 0; i < PROJECTS; i++) {
+        char project[32];
+        snprintf(project, sizeof(project), "stamp-project-%d", i);
+        cleanup_project_db(cache, project);
+    }
+    cbm_rmdir(cache);
+
+    ASSERT_EQ(matched, PROJECTS);
+    ASSERT_TRUE(alias_has);
+    ASSERT_TRUE(identity_lacks);
+    ASSERT_TRUE(identity_tree_lacks);
+    ASSERT_TRUE(metadata_lacks);
     PASS();
 }
 
@@ -29179,6 +29303,7 @@ SUITE(mcp) {
     RUN_TEST(tool_query_graph_prefix_directory_is_lossless_and_json_stays_direct);
     RUN_TEST(tool_query_graph_prefix_directory_recovers_rows_beyond_raw_estimate);
     RUN_TEST(tool_list_projects_tree_uses_one_stable_header_and_keeps_json_direct);
+    RUN_TEST(tool_list_projects_stats_indexed_at_matches_index_status);
     RUN_TEST(tool_list_projects_scan_stops_at_request_cancellation_issue2796);
     RUN_TEST(tool_project_name_miss_scan_stops_at_request_cancellation_issue2796);
     RUN_TEST(tool_project_discovery_agrees_across_store_switches_issue1115);
